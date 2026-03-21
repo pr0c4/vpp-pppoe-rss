@@ -27,6 +27,9 @@
 #include <dpdk/buffer.h>
 #include <dpdk/device/dpdk.h>
 #include <dpdk/device/dpdk_priv.h>
+#ifdef RTE_NET_I40E
+#include <rte_pmd_i40e.h>
+#endif
 #include <vppinfra/error.h>
 
 /* DPDK TX offload to vnet hw interface caps mapppings */
@@ -52,6 +55,68 @@ dpdk_device_error (dpdk_device_t * xd, char *str, int rv)
   xd->errors = clib_error_return (xd->errors, "%s[port:%d, errno:%d]: %s",
 				  str, xd->port_id, rv, rte_strerror (rv));
 }
+
+#ifdef RTE_NET_I40E
+static void
+dpdk_i40e_apply_pppoe_rss_remap (dpdk_device_t *xd)
+{
+  /* Intel PPPoE DDP profile v1.0.0.0 maps PPPoE PCTYPEs to these flow types
+   * so the i40e PMD can reuse its IPv4/IPv6 RSS handling. */
+  struct rte_pmd_i40e_flow_type_mapping mapping[] = {
+    { .flow_type = 4, .pctype = (1ULL << 15) },   /* PPPoE IPv4 */
+    { .flow_type = 10, .pctype = (1ULL << 16) },   /* PPPoE IPv6 */
+    { .flow_type = 14, .pctype = (1ULL << 17) },   /* PPPoE control */
+  };
+  int rv;
+
+  rv = rte_pmd_i40e_flow_type_mapping_update (xd->port_id, mapping,
+					      ARRAY_LEN (mapping), 0);
+  if (rv)
+    {
+      dpdk_log_warn ("[%u] failed to apply i40e PPPoE RSS remap: %s",
+		     xd->port_id, rte_strerror (-rv));
+      return;
+    }
+
+  dpdk_log_info ("[%u] applied i40e PPPoE RSS remap", xd->port_id);
+}
+
+static void
+dpdk_i40e_update_rss_hash_conf (dpdk_device_t *xd, struct rte_eth_dev_info *di,
+				struct rte_eth_conf *conf)
+{
+  struct rte_eth_rss_conf rss_conf = conf->rx_adv_conf.rss_conf;
+  u64 rss_hf = xd->conf.rss_hf;
+  int rv;
+
+  if (conf->rxmode.mq_mode != RTE_ETH_MQ_RX_RSS)
+    return;
+
+  if (di->flow_type_rss_offloads & RTE_ETH_RSS_PPPOE)
+    rss_hf |= RTE_ETH_RSS_PPPOE;
+
+  rss_hf &= di->flow_type_rss_offloads;
+  if (rss_hf == 0)
+    return;
+
+  rss_conf.rss_key = NULL;
+  rss_conf.rss_key_len = 0;
+  rss_conf.rss_hf = rss_hf;
+
+  rv = rte_eth_dev_rss_hash_update (xd->port_id, &rss_conf);
+  if (rv)
+    {
+      dpdk_log_warn ("[%u] failed to update i40e RSS hash config: %s",
+		     xd->port_id, rte_strerror (-rv));
+      return;
+    }
+
+  xd->conf.rss_hf = rss_hf;
+  conf->rx_adv_conf.rss_conf.rss_hf = rss_hf;
+  dpdk_log_info ("[%u] updated i40e RSS hash config: %U", xd->port_id,
+		 format_dpdk_rss_hf_name, rss_hf);
+}
+#endif
 
 void
 dpdk_device_setup (dpdk_device_t * xd)
@@ -189,6 +254,17 @@ retry:
     {
       conf.intr_conf.rxq = 0;
       goto retry;
+    }
+
+  if (xd->flags & DPDK_DEVICE_FLAG_I40E_PPPOE_RSS_REMAP)
+    {
+#ifdef RTE_NET_I40E
+      dpdk_i40e_apply_pppoe_rss_remap (xd);
+      dpdk_i40e_update_rss_hash_conf (xd, &dev_info, &conf);
+#else
+      dpdk_log_warn ("[%u] i40e PPPoE RSS remap requested but DPDK was built "
+		     "without i40e PMD support", xd->port_id);
+#endif
     }
 
 #if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)

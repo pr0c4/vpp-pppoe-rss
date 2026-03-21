@@ -601,6 +601,26 @@ dpdk_lib_init (dpdk_main_t * dm)
       if (devconf->disable_rxq_int)
 	xd->conf.enable_rxq_int = 0;
 
+      if (devconf->i40e_pppoe_rss_remap ==
+	  DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_ON)
+	{
+    if (!strcmp (di.driver_name, "net_i40e"))
+      {
+#ifdef RTE_NET_I40E
+        dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_I40E_PPPOE_RSS_REMAP,
+            1);
+#else
+        dpdk_log_warn (
+    "[%u] i40e-pppoe-rss-remap requested but DPDK was built without "
+    "i40e PMD support", port_id);
+#endif
+      }
+    else
+      dpdk_log_warn (
+        "[%u] i40e-pppoe-rss-remap requested for driver '%s'",
+        port_id, di.driver_name);
+	}
+
       dpdk_device_setup (xd);
 
       /* rss queues should be configured after dpdk_device_setup() */
@@ -982,12 +1002,16 @@ dpdk_device_config (dpdk_config_main_t *conf, void *addr,
     {
       devconf->pci_addr.as_u32 = ((vlib_pci_addr_t *) (addr))->as_u32;
       devconf->tso = DPDK_DEVICE_TSO_DEFAULT;
+      devconf->i40e_pppoe_rss_remap =
+	DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT;
       devconf->dev_addr_type = VNET_DEV_ADDR_PCI;
     }
   else if (addr_type == VNET_DEV_ADDR_VMBUS)
     {
       devconf->vmbus_addr = *((vlib_vmbus_addr_t *) (addr));
       devconf->tso = DPDK_DEVICE_TSO_DEFAULT;
+      devconf->i40e_pppoe_rss_remap =
+	DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT;
       devconf->dev_addr_type = VNET_DEV_ADDR_VMBUS;
     }
 
@@ -1031,6 +1055,14 @@ dpdk_device_config (dpdk_config_main_t *conf, void *addr,
       else if (unformat (input, "tso off"))
 	{
 	  devconf->tso = DPDK_DEVICE_TSO_OFF;
+	}
+      else if (unformat (input, "i40e-pppoe-rss-remap on"))
+	{
+	  devconf->i40e_pppoe_rss_remap = DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_ON;
+	}
+      else if (unformat (input, "i40e-pppoe-rss-remap off"))
+	{
+	  devconf->i40e_pppoe_rss_remap = DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_OFF;
 	}
       else if (unformat (input, "devargs %s", &devconf->devargs))
 	;
@@ -1414,6 +1446,12 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
 
       /* copy tso config from default device */
       _ (tso)
+
+      /* copy i40e pppoe rss remap config from default device */
+      if (devconf->i40e_pppoe_rss_remap ==
+	  DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT)
+	devconf->i40e_pppoe_rss_remap =
+	  conf->default_devconf.i40e_pppoe_rss_remap;
 
       /* copy tso config from default device */
       _ (devargs)

@@ -63,6 +63,7 @@ typedef uint16_t dpdk_portid_t;
 #define foreach_dpdk_device_flags                                             \
   _ (0, ADMIN_UP, "admin-up")                                                 \
   _ (1, PROMISC, "promisc")                                                   \
+  _ (2, I40E_PPPOE_RSS_REMAP, "i40e-pppoe-rss-remap")                        \
   _ (3, PMD_INIT_FAIL, "pmd-init-fail")                                       \
   _ (4, MAYBE_MULTISEG, "maybe-multiseg")                                     \
   _ (5, HAVE_SUBIF, "subif")                                                  \
@@ -271,12 +272,17 @@ typedef struct
 #undef _
     clib_bitmap_t * workers;
   u8 tso;
+  u8 i40e_pppoe_rss_remap;
   u8 *devargs;
   clib_bitmap_t *rss_queues;
 
 #define DPDK_DEVICE_TSO_DEFAULT 0
 #define DPDK_DEVICE_TSO_OFF 1
 #define DPDK_DEVICE_TSO_ON  2
+
+#define DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT 0
+#define DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_OFF 1
+#define DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_ON 2
 } dpdk_device_config_t;
 
 typedef struct
