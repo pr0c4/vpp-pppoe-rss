@@ -13,6 +13,13 @@ This is a fork of [FD.io VPP](https://fd.io/) `v25.06` with two sets of
 changes applied on top, purpose-built for running a **PPPoE Broadband Network
 Gateway (BNG)** on **Intel X710/E710 NICs** with the Intel PPPoE DDP profile.
 
+This VPP build is intended to be used with
+[**accel-ppp-ng**](https://github.com/accel-ppp/accel-ppp-ng) as the **PPPoE
+control plane**.  accel-ppp-ng handles subscriber authentication (PAP/CHAP),
+PPP negotiation (LCP/IPCP/IPv6CP), RADIUS accounting, IP address assignment,
+and session lifecycle — while VPP handles the **data plane** at wire speed,
+forwarding PPPoE-encapsulated packets across workers using DPDK.
+
 | Layer | Commits | Purpose |
 |-------|---------|---------|
 | VPP v25.06 base | 14,376 | Upstream VPP release |
@@ -67,6 +74,49 @@ dst-ip, src-port, dst-port).
 
 All code is guarded by `#ifdef RTE_NET_I40E` so builds without the i40e PMD
 compile cleanly.
+
+---
+
+## Why the VyOS Patches?
+
+Upstream VPP `v25.06` does **not** include automated PPPoE session management.
+The VyOS project maintains a patch set that adds critical features required for
+a production PPPoE BNG:
+
+- **PPPoE session management** (patches 0013–0014) — VPP's built-in PPPoE plugin
+  only provides basic encap/decap.  The VyOS patches add automated session
+  creation/deletion driven by the control plane (accel-ppp-ng), as well as
+  passthrough of IPv6 Neighbor Discovery and DHCPv6 packets so dual-stack
+  subscribers work correctly.
+- **Linux Control Plane (LCP) resync** (patches 0009–0010, 0012) — keeps VPP's
+  FIB in sync with the Linux routing table, which is essential when accel-ppp-ng
+  injects subscriber routes via the kernel.
+- **XFRM/IPsec support** (patches 0001–0008, 0015–0017, 0019, 0023) — if your
+  BNG also terminates IPsec tunnels (e.g. L2TP/IPsec), these patches add full
+  XFRM netlink integration so VPP can offload IPsec from the kernel.
+- **Policer features** (patch 0018) — per-subscriber rate limiting via the
+  unicast/multicast arc, used to enforce subscriber bandwidth profiles.
+- **DET44 IPFIX** (patch 0021) — if you use deterministic NAT44, this patch adds
+  IPFIX logging for regulatory compliance.
+- **Systemd notify** (patch 0022) — lets systemd know when VPP is fully ready,
+  so dependent services (like accel-ppp-ng) start at the right time.
+- **Build and version fixes** (patches 0011, 0020) — Debian 12 compatibility and
+  VyOS-specific versioning.
+
+Without these patches, VPP cannot function as a PPPoE BNG with accel-ppp-ng.
+
+## Why the RSS Patch?
+
+The RSS patch solves a **critical performance problem** specific to Intel
+X710/E710 NICs with the PPPoE DDP profile.  Without it, **all PPPoE subscriber
+traffic is processed by a single CPU core** (worker 0), while the remaining
+workers sit idle.  This limits your BNG throughput to whatever one core can
+push — typically 2–4 Gbps — even if you have a 10 Gbps NIC and 4+ workers
+available.
+
+With the RSS patch enabled, traffic is hashed on the inner IPv4/IPv6 4-tuple
+and distributed across all workers, achieving **near-linear scaling** with the
+number of cores.
 
 ---
 
@@ -173,7 +223,7 @@ sudo vppctl show runtime | grep -E 'Thread|dpdk-input'
 | DDP Profile | E710 PPPoE and PPPoL2TPv2 v1.0.0.0 |
 | CPU | 4 workers (cores 4–7), main on core 1 |
 | OS | Debian 12 |
-| PPPoE | accel-ppp for session management |
+| Control Plane | [accel-ppp-ng](https://github.com/accel-ppp/accel-ppp-ng) for PPPoE session management, RADIUS, IP assignment |
 | Test | iperf3 -P8 across 2 PPPoE sessions, forward + reverse |
 | Result | Traffic distributed across all 4 workers (was 100% on worker 0 before fix) |
 
