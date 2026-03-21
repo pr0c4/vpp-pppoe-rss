@@ -1,0 +1,237 @@
+From: VPP PPPoE RSS <noreply@local>
+Date: Sat, 21 Mar 2026 00:00:00 +0000
+Subject: [PATCH] dpdk: i40e: add opt-in PPPoE RSS remap for Intel DDP
+
+When an Intel X710/E710 NIC has the "PPPoE and PPPoL2TPv2" DDP profile
+loaded, the firmware advertises PCTYPEs 15 (PPPoE IPv4), 16 (PPPoE IPv6)
+and 17 (PPPoE control) but the i40e PMD does not map these to RSS flow
+types by default.  This means all PPPoE traffic hashes to a single
+receive queue regardless of the inner IP 4-tuple.
+
+This patch adds a per-device "i40e-pppoe-rss-remap" option that, when
+set to "on", programs the PCTYPE-to-flow-type mapping inside VPP's own
+DPDK instance and adds RTE_ETH_RSS_PPPOE to the RSS hash function so
+that PPPoE-encapsulated traffic is distributed across all configured RX
+queues based on the inner IPv4/IPv6 4-tuple.
+
+Usage in startup.conf:
+
+  dpdk {
+    dev 0000:01:00.0 {
+      name eth2
+      i40e-pppoe-rss-remap on
+    }
+  }
+
+The option is guarded by #ifdef RTE_NET_I40E so builds that exclude the
+i40e PMD continue to compile cleanly.
+
+Signed-off-by: VPP PPPoE RSS <noreply@local>
+---
+diff --git a/src/plugins/dpdk/device/common.c b/src/plugins/dpdk/device/common.c
+index 7671fc263..966040a23 100644
+--- a/src/plugins/dpdk/device/common.c
++++ b/src/plugins/dpdk/device/common.c
+@@ -27,6 +27,9 @@
+ #include <dpdk/buffer.h>
+ #include <dpdk/device/dpdk.h>
+ #include <dpdk/device/dpdk_priv.h>
++#ifdef RTE_NET_I40E
++#include <rte_pmd_i40e.h>
++#endif
+ #include <vppinfra/error.h>
+ 
+ /* DPDK TX offload to vnet hw interface caps mapppings */
+@@ -53,6 +56,68 @@ dpdk_device_error (dpdk_device_t * xd, char *str, int rv)
+ 				  str, xd->port_id, rv, rte_strerror (rv));
+ }
+ 
++#ifdef RTE_NET_I40E
++static void
++dpdk_i40e_apply_pppoe_rss_remap (dpdk_device_t *xd)
++{
++  /* Intel PPPoE DDP profile v1.0.0.0 maps PPPoE PCTYPEs to these flow types
++   * so the i40e PMD can reuse its IPv4/IPv6 RSS handling. */
++  struct rte_pmd_i40e_flow_type_mapping mapping[] = {
++    { .flow_type = 4, .pctype = (1ULL << 15) },   /* PPPoE IPv4 */
++    { .flow_type = 10, .pctype = (1ULL << 16) },   /* PPPoE IPv6 */
++    { .flow_type = 14, .pctype = (1ULL << 17) },   /* PPPoE control */
++  };
++  int rv;
++
++  rv = rte_pmd_i40e_flow_type_mapping_update (xd->port_id, mapping,
++					      ARRAY_LEN (mapping), 0);
++  if (rv)
++    {
++      dpdk_log_warn ("[%u] failed to apply i40e PPPoE RSS remap: %s",
++		     xd->port_id, rte_strerror (-rv));
++      return;
++    }
++
++  dpdk_log_info ("[%u] applied i40e PPPoE RSS remap", xd->port_id);
++}
++
++static void
++dpdk_i40e_update_rss_hash_conf (dpdk_device_t *xd, struct rte_eth_dev_info *di,
++				struct rte_eth_conf *conf)
++{
++  struct rte_eth_rss_conf rss_conf = conf->rx_adv_conf.rss_conf;
++  u64 rss_hf = xd->conf.rss_hf;
++  int rv;
++
++  if (conf->rxmode.mq_mode != RTE_ETH_MQ_RX_RSS)
++    return;
++
++  if (di->flow_type_rss_offloads & RTE_ETH_RSS_PPPOE)
++    rss_hf |= RTE_ETH_RSS_PPPOE;
++
++  rss_hf &= di->flow_type_rss_offloads;
++  if (rss_hf == 0)
++    return;
++
++  rss_conf.rss_key = NULL;
++  rss_conf.rss_key_len = 0;
++  rss_conf.rss_hf = rss_hf;
++
++  rv = rte_eth_dev_rss_hash_update (xd->port_id, &rss_conf);
++  if (rv)
++    {
++      dpdk_log_warn ("[%u] failed to update i40e RSS hash config: %s",
++		     xd->port_id, rte_strerror (-rv));
++      return;
++    }
++
++  xd->conf.rss_hf = rss_hf;
++  conf->rx_adv_conf.rss_conf.rss_hf = rss_hf;
++  dpdk_log_info ("[%u] updated i40e RSS hash config: %U", xd->port_id,
++		 format_dpdk_rss_hf_name, rss_hf);
++}
++#endif
++
+ void
+ dpdk_device_setup (dpdk_device_t * xd)
+ {
+@@ -191,6 +256,17 @@ retry:
+       goto retry;
+     }
+ 
++  if (xd->flags & DPDK_DEVICE_FLAG_I40E_PPPOE_RSS_REMAP)
++    {
++#ifdef RTE_NET_I40E
++      dpdk_i40e_apply_pppoe_rss_remap (xd);
++      dpdk_i40e_update_rss_hash_conf (xd, &dev_info, &conf);
++#else
++      dpdk_log_warn ("[%u] i40e PPPoE RSS remap requested but DPDK was built "
++		     "without i40e PMD support", xd->port_id);
++#endif
++    }
++
+ #if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
+   rte_eth_dev_set_mtu (xd->port_id,
+ 		       max_frame_size - xd->driver_frame_overhead);
+diff --git a/src/plugins/dpdk/device/dpdk.h b/src/plugins/dpdk/device/dpdk.h
+index 70d9cc715..501058e9b 100644
+--- a/src/plugins/dpdk/device/dpdk.h
++++ b/src/plugins/dpdk/device/dpdk.h
+@@ -63,6 +63,7 @@ typedef uint16_t dpdk_portid_t;
+ #define foreach_dpdk_device_flags                                             \
+   _ (0, ADMIN_UP, "admin-up")                                                 \
+   _ (1, PROMISC, "promisc")                                                   \
++  _ (2, I40E_PPPOE_RSS_REMAP, "i40e-pppoe-rss-remap")                        \
+   _ (3, PMD_INIT_FAIL, "pmd-init-fail")                                       \
+   _ (4, MAYBE_MULTISEG, "maybe-multiseg")                                     \
+   _ (5, HAVE_SUBIF, "subif")                                                  \
+@@ -271,12 +272,17 @@ typedef struct
+ #undef _
+     clib_bitmap_t * workers;
+   u8 tso;
++  u8 i40e_pppoe_rss_remap;
+   u8 *devargs;
+   clib_bitmap_t *rss_queues;
+ 
+ #define DPDK_DEVICE_TSO_DEFAULT 0
+ #define DPDK_DEVICE_TSO_OFF 1
+ #define DPDK_DEVICE_TSO_ON  2
++
++#define DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT 0
++#define DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_OFF 1
++#define DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_ON 2
+ } dpdk_device_config_t;
+ 
+ typedef struct
+diff --git a/src/plugins/dpdk/device/init.c b/src/plugins/dpdk/device/init.c
+index 06f5c556a..eb244875b 100644
+--- a/src/plugins/dpdk/device/init.c
++++ b/src/plugins/dpdk/device/init.c
+@@ -601,6 +601,26 @@ dpdk_lib_init (dpdk_main_t * dm)
+       if (devconf->disable_rxq_int)
+ 	xd->conf.enable_rxq_int = 0;
+ 
++      if (devconf->i40e_pppoe_rss_remap ==
++	  DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_ON)
++	{
++    if (!strcmp (di.driver_name, "net_i40e"))
++      {
++#ifdef RTE_NET_I40E
++        dpdk_device_flag_set (xd, DPDK_DEVICE_FLAG_I40E_PPPOE_RSS_REMAP,
++            1);
++#else
++        dpdk_log_warn (
++    "[%u] i40e-pppoe-rss-remap requested but DPDK was built without "
++    "i40e PMD support", port_id);
++#endif
++      }
++    else
++      dpdk_log_warn (
++        "[%u] i40e-pppoe-rss-remap requested for driver '%s'",
++        port_id, di.driver_name);
++	}
++
+       dpdk_device_setup (xd);
+ 
+       /* rss queues should be configured after dpdk_device_setup() */
+@@ -982,12 +1002,16 @@ dpdk_device_config (dpdk_config_main_t *conf, void *addr,
+     {
+       devconf->pci_addr.as_u32 = ((vlib_pci_addr_t *) (addr))->as_u32;
+       devconf->tso = DPDK_DEVICE_TSO_DEFAULT;
++      devconf->i40e_pppoe_rss_remap =
++	DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT;
+       devconf->dev_addr_type = VNET_DEV_ADDR_PCI;
+     }
+   else if (addr_type == VNET_DEV_ADDR_VMBUS)
+     {
+       devconf->vmbus_addr = *((vlib_vmbus_addr_t *) (addr));
+       devconf->tso = DPDK_DEVICE_TSO_DEFAULT;
++      devconf->i40e_pppoe_rss_remap =
++	DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT;
+       devconf->dev_addr_type = VNET_DEV_ADDR_VMBUS;
+     }
+ 
+@@ -1032,6 +1056,14 @@ dpdk_device_config (dpdk_config_main_t *conf, void *addr,
+ 	{
+ 	  devconf->tso = DPDK_DEVICE_TSO_OFF;
+ 	}
++      else if (unformat (input, "i40e-pppoe-rss-remap on"))
++	{
++	  devconf->i40e_pppoe_rss_remap = DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_ON;
++	}
++      else if (unformat (input, "i40e-pppoe-rss-remap off"))
++	{
++	  devconf->i40e_pppoe_rss_remap = DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_OFF;
++	}
+       else if (unformat (input, "devargs %s", &devconf->devargs))
+ 	;
+       else if (unformat (input, "rss-queues %U",
+@@ -1415,6 +1447,12 @@ dpdk_config (vlib_main_t * vm, unformat_input_t * input)
+       /* copy tso config from default device */
+       _ (tso)
+ 
++      /* copy i40e pppoe rss remap config from default device */
++      if (devconf->i40e_pppoe_rss_remap ==
++	  DPDK_DEVICE_I40E_PPPOE_RSS_REMAP_DEFAULT)
++	devconf->i40e_pppoe_rss_remap =
++	  conf->default_devconf.i40e_pppoe_rss_remap;
++
+       /* copy tso config from default device */
+       _ (devargs)
+ 
