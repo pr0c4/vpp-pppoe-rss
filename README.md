@@ -1,108 +1,197 @@
-Vector Packet Processing
-========================
+VPP 25.06 — PPPoE BNG with Intel i40e RSS Fix
+==============================================
 
-## Introduction
+> **Use branch `v25.06-vyos-pppoe-rss` only.**
+> This is the only branch that contains both the VyOS patches and the PPPoE RSS fix.
+> All other branches are upstream VPP and should not be used for PPPoE BNG deployments.
 
-The VPP platform is an extensible framework that provides out-of-the-box
-production quality switch/router functionality. It is the open source version
-of Cisco's Vector Packet Processing (VPP) technology: a high performance,
-packet-processing stack that can run on commodity CPUs.
+---
 
-The benefits of this implementation of VPP are its high performance, proven
-technology, its modularity and flexibility, and rich feature set.
+## What is this?
 
-For more information on VPP and its features please visit the
-[FD.io website](http://fd.io/) and
-[What is VPP?](https://wiki.fd.io/view/VPP/What_is_VPP%3F) pages.
+This is a fork of [FD.io VPP](https://fd.io/) `v25.06` with two sets of
+changes applied on top, purpose-built for running a **PPPoE Broadband Network
+Gateway (BNG)** on **Intel X710/E710 NICs** with the Intel PPPoE DDP profile.
 
+| Layer | Commits | Purpose |
+|-------|---------|---------|
+| VPP v25.06 base | 14,376 | Upstream VPP release |
+| VyOS patches | 24 | XFRM/IPsec, PPPoE session mgmt, LCP resync, policer, DET44 IPFIX, systemd notify, VyOS versioning |
+| **PPPoE RSS fix** | **1** | **Intel i40e PPPoE RSS remap — distributes PPPoE traffic across all RX queues / workers** |
 
-## Changes
+---
 
-Details of the changes leading up to this version of VPP can be found under
-doc/releasenotes.
+## The Problem
 
+When an Intel X710/E710 NIC has the "PPPoE and PPPoL2TPv2" Dynamic Device
+Personalization (DDP) profile loaded, the firmware advertises new PCTYPEs for
+PPPoE traffic:
 
-## Directory layout
+| PCTYPE | Description |
+|--------|-------------|
+| 15 | PPPoE IPv4 |
+| 16 | PPPoE IPv6 |
+| 17 | PPPoE control |
 
-| Directory name         | Description                                 |
-| ---------------------- | ------------------------------------------- |
-| build-data             | Build metadata                              |
-| build-root             | Build output directory                      |
-| docs                   | Sphinx Documentation                        |
-| dpdk                   | DPDK patches and build infrastructure       |
-| extras/libmemif        | Client library for memif                    |
-| src/examples           | VPP example code                            |
-| src/plugins            | VPP bundled plugins directory               |
-| src/svm                | Shared virtual memory allocation library    |
-| src/tests              | Standalone tests (not part of test harness) |
-| src/vat                | VPP API test program                        |
-| src/vlib               | VPP application library                     |
-| src/vlibapi            | VPP API library                             |
-| src/vlibmemory         | VPP Memory management                       |
-| src/vnet               | VPP networking                              |
-| src/vpp                | VPP application                             |
-| src/vpp-api            | VPP application API bindings                |
-| src/vppinfra           | VPP core library                            |
-| src/vpp/api            | Not-yet-relocated API bindings              |
-| test                   | Unit tests and Python test harness          |
+However, the DPDK **i40e PMD does not map these PCTYPEs to RSS flow types**.
+The result: **100% of PPPoE ingress traffic lands on RX queue 0 (worker 0)**,
+regardless of how many workers are configured. The other workers sit idle.
 
-## Getting started
+## The Fix
 
-In general anyone interested in building, developing or running VPP should
-consult the [VPP wiki](https://wiki.fd.io/view/VPP) for more complete
-documentation.
+The RSS fix patch adds an opt-in per-device configuration option that programs
+the PCTYPE-to-flow-type mapping **inside VPP's own DPDK instance** and adds
+`RTE_ETH_RSS_PPPOE` to the RSS hash function.
 
-In particular, readers are recommended to take a look at [Pulling, Building,
-Running, Hacking, Pushing](https://wiki.fd.io/view/VPP/Pulling,_Building,_Run
-ning,_Hacking_and_Pushing_VPP_Code) which provides extensive step-by-step
-coverage of the topic.
+### What it does
 
-For the impatient, some salient information is distilled below.
+1. **PCTYPE → flow-type remap** via `rte_pmd_i40e_flow_type_mapping_update()`:
+   - `(1ULL << 15)` → flow type 4 (IPv4)
+   - `(1ULL << 16)` → flow type 10 (IPv6)
+   - `(1ULL << 17)` → flow type 14 (fragmented IPv4)
 
+2. **RSS hash update** via `rte_eth_dev_rss_hash_update()`:
+   - Adds `RTE_ETH_RSS_PPPOE` to the active RSS hash function
 
-### Quick-start: On an existing Linux host
+After the fix, PPPoE-encapsulated traffic is distributed across **all
+configured RX queues** based on the **inner IPv4/IPv6 4-tuple** (src-ip,
+dst-ip, src-port, dst-port).
 
-To install system dependencies, build VPP and then install it, simply run the
-build script. This should be performed a non-privileged user with `sudo`
-access from the project base directory:
+### Files modified (3 files, +120 lines)
 
-    ./extras/vagrant/build.sh
+| File | Changes |
+|------|---------|
+| `src/plugins/dpdk/device/dpdk.h` | +6 — device flag, config field, DEFAULT/OFF/ON macros |
+| `src/plugins/dpdk/device/init.c` | +38 — config parsing, default inheritance, `net_i40e` driver guard |
+| `src/plugins/dpdk/device/common.c` | +76 — PCTYPE remap helper, RSS hash update helper, hook after `rte_eth_dev_configure()` |
 
-If you want a more fine-grained approach because you intend to do some
-development work, the `Makefile` in the root directory of the source tree
-provides several convenience shortcuts as `make` targets that may be of
-interest. To see the available targets run:
+All code is guarded by `#ifdef RTE_NET_I40E` so builds without the i40e PMD
+compile cleanly.
 
-    make
+---
 
+## VyOS Patches (24 total)
 
-### Quick-start: Vagrant
+| # | Patch | Area |
+|---|-------|------|
+| 0001–0008 | XFRM/IPsec netlink support | linux-cp |
+| 0009–0010 | IP FIB resync with Linux state | linux-cp |
+| 0011 | Debian 12 build compatibility | build |
+| 0012 | Routing for prefixes with no paths | linux-cp |
+| 0013 | PPPoE automated session management | pppoe |
+| 0014 | PPPoE pass ND and DHCPv6 option | pppoe |
+| 0015 | XFRM feature updates | linux-cp |
+| 0016 | AEAD RFC4106 AES-GCM support | linux-cp |
+| 0017 | XFRM netlink socket at config time | linux-cp |
+| 0018 | Policer unicast/multicast arc features | policer |
+| 0019 | AES-GCM-256 misidentification fix | linux-cp |
+| 0020 | VyOS-specific versioning format | version |
+| 0021 | DET44 IPFIX support | det44 |
+| 0022 | Systemd notify support | vlib |
+| 0023 | Skip SA ops for non-VPP interfaces | linux-cp |
+| 0024 | IPv6 ICMP RA punt shortcut | ip6 |
 
-The directory `extras/vagrant` contains a `VagrantFile` and supporting
-scripts to bootstrap a working VPP inside a Vagrant-managed Virtual Machine.
-This VM can then be used to test concepts with VPP or as a development
-platform to extend VPP. Some obvious caveats apply when using a VM for VPP
-since its performance will never match that of bare metal; if your work is
-timing or performance sensitive, consider using bare metal in addition or
-instead of the VM.
+---
 
-For this to work you will need a working installation of Vagrant. Instructions
-for this can be found [on the Setting up Vagrant wiki page]
-(https://wiki.fd.io/view/DEV/Setting_Up_Vagrant).
+## Quick Start
 
-### Quick-start: FreeBSD
+### Build
 
-VPP is packaged in the FreeBSD ports system. Binary packages are available and
-can be installed with the following command:
+```bash
+git clone -b v25.06-vyos-pppoe-rss https://github.com/pr0c4/vpp-pppoe-rss.git vpp
+cd vpp
+VPP_EXCLUDED_PLUGINS=af_xdp make pkg-deb-debug
+```
 
-    # pkg install vpp
+> `af_xdp` is excluded due to a pre-existing libbpf `-fPIC` linker issue.
+> For a release build use `make pkg-deb` instead of `make pkg-deb-debug`.
 
+### Install
 
-## More information
+```bash
+sudo dpkg -r vpp vpp-plugin-dpdk vpp-plugin-core vpp-dbg vpp-dev 2>/dev/null
+sudo dpkg -i build-root/vpp_*.deb \
+             build-root/vpp-plugin-dpdk_*.deb \
+             build-root/vpp-plugin-core_*.deb
+sudo apt-get install -f -y
+```
 
-Several modules provide documentation, see @subpage user_doc for more
-end-user-oriented information. Also see @subpage dev_doc for developer notes.
+### Configure
 
-Visit the [VPP wiki](https://wiki.fd.io/view/VPP) for details on more
-advanced building strategies and other development notes.
+Add `i40e-pppoe-rss-remap on` to your NIC's device stanza in
+`/etc/vpp/startup.conf`:
 
+```
+dpdk {
+  dev default {
+    num-rx-queues 4
+    num-tx-queues 4
+  }
+
+  dev 0000:01:00.0 {
+    name eth2
+    i40e-pppoe-rss-remap on
+  }
+}
+```
+
+The option can also be set in `dev default` to apply to all i40e NICs.
+It is silently ignored for non-i40e drivers (with a warning logged).
+
+### Prerequisites
+
+The Intel PPPoE DDP profile **must be loaded before VPP starts**. Use a
+systemd oneshot service ordered `Before=vpp.service` that runs `dpdk-testpmd`
+to load the DDP package onto the NIC firmware.
+
+### Verify
+
+```bash
+# Check logs
+sudo journalctl -u vpp --no-pager | grep -i 'pppoe\|rss'
+# Expected:
+#   dpdk: [0] applied i40e PPPoE RSS remap
+#   dpdk: [0] updated i40e RSS hash config: ...pppoe...
+
+# Check device flags
+sudo vppctl show hardware-interfaces eth2
+
+# Check per-worker traffic distribution
+sudo vppctl clear runtime
+# ... generate traffic ...
+sudo vppctl show runtime | grep -E 'Thread|dpdk-input'
+# Should show dpdk-input vectors on ALL worker threads
+```
+
+---
+
+## Tested Configuration
+
+| Component | Details |
+|-----------|---------|
+| NIC | Intel X710 10GbE (i40e), PCI 0000:01:00.0 |
+| DDP Profile | E710 PPPoE and PPPoL2TPv2 v1.0.0.0 |
+| CPU | 4 workers (cores 4–7), main on core 1 |
+| OS | Debian 12 |
+| PPPoE | accel-ppp for session management |
+| Test | iperf3 -P8 across 2 PPPoE sessions, forward + reverse |
+| Result | Traffic distributed across all 4 workers (was 100% on worker 0 before fix) |
+
+---
+
+## Troubleshooting
+
+| Problem | Solution |
+|---------|----------|
+| `af_xdp` linker error | Build with `VPP_EXCLUDED_PLUGINS=af_xdp` |
+| VPP won't start via systemctl | Remove `interactive` from startup.conf |
+| "Main heap allocation failure" | `sudo killall -9 vpp_main && sudo rm -f /dev/hugepages/vpp* /dev/shm/vpp*` |
+| RSS remap not in logs | Verify NIC is i40e, confirm `i40e-pppoe-rss-remap on` in startup.conf |
+| Traffic still on one worker | Confirm DDP profile is loaded, ensure multiple flows exist |
+
+---
+
+## License
+
+VPP is licensed under the Apache License 2.0. See [COPYING](COPYING) for
+details. The RSS fix and this README are provided under the same license.
