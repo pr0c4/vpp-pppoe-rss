@@ -140,6 +140,10 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  u32 flow_hash0 = vnet_l2_compute_flow_hash (b0);
 	  u32 flow_hash1 = vnet_l2_compute_flow_hash (b1);
 
+	  /* Per-buffer drop flags — set during tunnel resolution,
+	   * consumed by the per-buffer rewrite split below. */
+	  u8 drop0 = 0, drop1 = 0;
+
 	  /* Get next node index and adj index from tunnel next_dpo */
 	  if (sw_if_index0 != vnet_buffer (b0)->sw_if_index[VLIB_TX])
 	    {
@@ -164,7 +168,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      next0 = VXLAN_ENCAP_NEXT_DROP;
 		      b0->error =
 			node->errors[VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
-		      goto trace_x2;
+		      drop0 = 1;
+		      sw_if_index0 = 0;
+		      goto resolve_b1;
 		    }
 		  hi0 = vnet_get_sup_hw_interface (vnm, recovered_sw0);
 		  if (PREDICT_FALSE (
@@ -175,7 +181,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      next0 = VXLAN_ENCAP_NEXT_DROP;
 		      b0->error =
 			node->errors[VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
-		      goto trace_x2;
+		      drop0 = 1;
+		      sw_if_index0 = 0;
+		      goto resolve_b1;
 		    }
 		  t0 = &vxm->tunnels[hi0->dev_instance];
 		  if (PREDICT_FALSE (t0->sw_if_index != recovered_sw0))
@@ -183,7 +191,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      next0 = VXLAN_ENCAP_NEXT_DROP;
 		      b0->error =
 			node->errors[VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
-		      goto trace_x2;
+		      drop0 = 1;
+		      sw_if_index0 = 0;
+		      goto resolve_b1;
 		    }
 		}
 	      /* Note: change to always set next0 if it may set to drop */
@@ -192,9 +202,11 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    }
 
 	  /* Get next node index and adj index from tunnel next_dpo */
+	resolve_b1:
 	  if (sw_if_index1 != vnet_buffer (b1)->sw_if_index[VLIB_TX])
 	    {
-	      if (sw_if_index0 == vnet_buffer (b1)->sw_if_index[VLIB_TX])
+	      if (!drop0 &&
+		  sw_if_index0 == vnet_buffer (b1)->sw_if_index[VLIB_TX])
 		{
 		  sw_if_index1 = sw_if_index0;
 		  t1 = t0;
@@ -221,7 +233,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  b1->error =
 			    node->errors
 			      [VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
-			  goto trace_x2;
+			  drop1 = 1;
+			  sw_if_index1 = 0;
+			  goto done_resolve;
 			}
 		      hi1 =
 			vnet_get_sup_hw_interface (vnm, recovered_sw1);
@@ -235,7 +249,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  b1->error =
 			    node->errors
 			      [VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
-			  goto trace_x2;
+			  drop1 = 1;
+			  sw_if_index1 = 0;
+			  goto done_resolve;
 			}
 		      t1 = &vxm->tunnels[hi1->dev_instance];
 		      if (PREDICT_FALSE (
@@ -245,7 +261,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  b1->error =
 			    node->errors
 			      [VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
-			  goto trace_x2;
+			  drop1 = 1;
+			  sw_if_index1 = 0;
+			  goto done_resolve;
 			}
 		    }
 		  /* Note: change to always set next1 if it may set to drop */
@@ -254,11 +272,13 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		}
 	    }
 
-	  vnet_buffer (b0)->ip.adj_index[VLIB_TX] = dpoi_idx0;
-	  vnet_buffer (b1)->ip.adj_index[VLIB_TX] = dpoi_idx1;
+	done_resolve:
+	  if (!drop0)
+	    vnet_buffer (b0)->ip.adj_index[VLIB_TX] = dpoi_idx0;
+	  if (!drop1)
+	    vnet_buffer (b1)->ip.adj_index[VLIB_TX] = dpoi_idx1;
 
 	  /* ── rewrite-header safety guard (per-buffer split) ── */
-	  u8 drop0 = 0, drop1 = 0;
 
 	  if (PREDICT_FALSE (
 		t0->rewrite_header.data_bytes != underlay_hdr_len))
@@ -497,7 +517,6 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		}
 	    }
 
-	trace_x2:
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
 	    {
 	      vxlan_encap_trace_t *tr =
