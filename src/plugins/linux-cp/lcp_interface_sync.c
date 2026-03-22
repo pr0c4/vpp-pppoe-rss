@@ -398,7 +398,7 @@ lcp_itf_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_create)
 	vnet_get_main (), sw->sw_if_index, format_lcp_itf_pair, sup_lip, name);
 
       lcp_itf_pair_create (sw->sw_if_index, name, LCP_ITF_HOST_TAP,
-			   sup_lip->lip_namespace, NULL);
+			   sup_lip->lip_namespace, ~0, NULL);
 
       vec_free (name);
     }

@@ -62,7 +62,7 @@ vl_api_lcp_itf_pair_add (u32 phy_sw_if_index, lip_host_type_t lip_host_type,
   vec_add1 (netns, 0);
 
   rv = lcp_itf_pair_create (phy_sw_if_index, host_if_name, lip_host_type,
-			    netns, host_sw_if_index_p);
+			    netns, ~0, host_sw_if_index_p);
 
   if (!rv && (vif_index_p != NULL))
     {
@@ -159,6 +159,61 @@ vl_api_lcp_itf_pair_add_del_v3_t_handler (vl_api_lcp_itf_pair_add_del_v3_t *mp)
 
   BAD_SW_IF_INDEX_LABEL;
   REPLY_MACRO2_END (VL_API_LCP_ITF_PAIR_ADD_DEL_V3_REPLY, ({
+		      rmp->host_sw_if_index = host_sw_if_index;
+		      rmp->vif_index = vif_index;
+		    }));
+}
+
+static void
+vl_api_lcp_itf_pair_add_del_v4_t_handler (
+  vl_api_lcp_itf_pair_add_del_v4_t *mp)
+{
+  u32 phy_sw_if_index, host_sw_if_index = ~0, vif_index = ~0;
+  vl_api_lcp_itf_pair_add_del_v4_reply_t *rmp;
+  lip_host_type_t lip_host_type;
+  int rv;
+
+  VALIDATE_SW_IF_INDEX_END (mp);
+
+  phy_sw_if_index = mp->sw_if_index;
+  lip_host_type = api_decode_host_type (mp->host_if_type);
+  if (mp->is_add)
+    {
+      u32 tap_instance = ntohl (mp->tap_instance);
+      u8 *host_if_name, *netns;
+      int host_len, netns_len;
+
+      host_if_name = netns = 0;
+      host_len = clib_strnlen ((char *) mp->host_if_name,
+			       sizeof (mp->host_if_name) - 1);
+      vec_add (host_if_name, mp->host_if_name, host_len);
+      vec_add1 (host_if_name, 0);
+
+      netns_len =
+	clib_strnlen ((char *) mp->netns, sizeof (mp->netns) - 1);
+      vec_add (netns, mp->netns, netns_len);
+      vec_add1 (netns, 0);
+
+      rv = lcp_itf_pair_create (phy_sw_if_index, host_if_name, lip_host_type,
+				netns, tap_instance, &host_sw_if_index);
+
+      if (!rv)
+	{
+	  lcp_itf_pair_t *pair =
+	    lcp_itf_pair_get (lcp_itf_pair_find_by_phy (phy_sw_if_index));
+	  vif_index = pair->lip_vif_index;
+	}
+
+      vec_free (host_if_name);
+      vec_free (netns);
+    }
+  else
+    {
+      rv = lcp_itf_pair_delete (phy_sw_if_index);
+    }
+
+  BAD_SW_IF_INDEX_LABEL;
+  REPLY_MACRO2_END (VL_API_LCP_ITF_PAIR_ADD_DEL_V4_REPLY, ({
 		      rmp->host_sw_if_index = host_sw_if_index;
 		      rmp->vif_index = vif_index;
 		    }));

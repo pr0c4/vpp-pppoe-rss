@@ -803,6 +803,7 @@ static clib_error_t *lcp_itf_pair_link_up_down (vnet_main_t *vnm,
 int
 lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
 		     lip_host_type_t host_if_type, u8 *ns,
+		     u32 tap_instance,
 		     u32 *host_sw_if_indexp)
 {
   vlib_main_t *vm;
@@ -1021,8 +1022,8 @@ lcp_itf_pair_create (u32 phy_sw_if_index, u8 *host_if_name,
 	  clib_max (1, lcp_get_default_num_queues (0 /* is_tx */)),
 	.num_tx_queues =
 	  clib_max (1, lcp_get_default_num_queues (1 /* is_tx */)),
-	.id = ~0,
-	.auto_id_offset = 4096,
+	.id = tap_instance,
+	.auto_id_offset = (tap_instance == ~0) ? 4096 : 0,
 	.sw_if_index = ~0,
 	.rx_ring_sz = 256,
 	.tx_ring_sz = 256,

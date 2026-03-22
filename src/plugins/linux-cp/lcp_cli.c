@@ -38,6 +38,7 @@ lcp_itf_pair_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
   u8 *host_if_name = NULL;
   lip_host_type_t host_if_type = LCP_ITF_HOST_TAP;
   u8 *ns = NULL;
+  u32 tap_instance = ~0;
   clib_error_t *error = NULL;
 
   if (unformat_user (input, unformat_line_input, line_input))
@@ -52,6 +53,8 @@ lcp_itf_pair_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	  else if (unformat (line_input, "host-if %s", &host_if_name))
 	    ;
 	  else if (unformat (line_input, "netns %s", &ns))
+	    ;
+	  else if (unformat (line_input, "instance %d", &tap_instance))
 	    ;
 	  else if (unformat (line_input, "tun"))
 	    host_if_type = LCP_ITF_HOST_TUN;
@@ -79,7 +82,7 @@ lcp_itf_pair_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
       int r;
 
       r = lcp_itf_pair_create (sw_if_index, host_if_name, host_if_type, ns,
-			       NULL);
+			       tap_instance, NULL);
       if (r)
 	error = clib_error_return (0, "linux-cp pair creation failed (%d)", r);
     }
@@ -93,7 +96,7 @@ lcp_itf_pair_create_command_fn (vlib_main_t *vm, unformat_input_t *input,
 VLIB_CLI_COMMAND (lcp_itf_pair_create_command, static) = {
   .path = "lcp create",
   .short_help = "lcp create <sw_if_index>|<if-name> host-if <host-if-name> "
-		"netns <namespace> [tun]",
+		"[instance <N>] [netns <namespace>] [tun]",
   .function = lcp_itf_pair_create_command_fn,
 };
 
