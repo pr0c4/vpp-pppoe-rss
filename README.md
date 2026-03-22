@@ -105,6 +105,99 @@ a production PPPoE BNG:
 
 Without these patches, VPP cannot function as a PPPoE BNG with accel-ppp-ng.
 
+## PPPoE over VXLAN
+
+This VPP build also supports **PPPoE over VXLAN** — terminating PPPoE
+subscribers on remote OLTs/DSLAMs connected via VXLAN tunnels.  The VXLAN
+encapsulation is handled entirely within VPP's data plane at wire speed.
+
+### Architecture
+
+```
+  Subscriber ← PPPoE → OLT/DSLAM ← VLAN → Remote Switch
+                                              ↓ VXLAN
+                                           VPP (BNG)
+                                              ↓ TAP (LCP)
+                                         accel-ppp-ng (CP)
+```
+
+- Each remote OLT VLAN is mapped to a dedicated VXLAN tunnel in VPP
+- VPP creates a Linux Control Plane (LCP) TAP interface for each VXLAN tunnel
+- accel-ppp-ng listens for PPPoE discovery on the TAP interfaces
+- VPP's PPPoE plugin maps data-plane to control-plane interfaces:
+  `create pppoe map dp vxlan_tunnel<N> cp tap<N>`
+- PPPoE data traffic is forwarded through VPP's packet graph without leaving
+  the data plane
+
+### VPP changes for PPPoE over VXLAN
+
+| Component | Changes | Purpose |
+|-----------|---------|----------|
+| `pppoe/pppoe_decap.c` | Conditional buffer reset, L2 length propagation, EtherType validation | Support stacked midchain (PPPoE on VXLAN) |
+| `pppoe/pppoe_cp_node.c` | L2-length-aware fallback-chain rewind | Correct CP dispatch for VXLAN-encapped PPPoE |
+| `vxlan/encap.c` | DPO fallback for stacked midchains, per-buffer safe drop, guarded traces | VXLAN encap for PPPoE return traffic |
+| `linux-cp/lcp_*.{c,h}` + `lcp.api` | `instance <N>` keyword + API v4 | Deterministic TAP numbering |
+
+### Deterministic TAP numbering (`instance` keyword)
+
+The `lcp create` command now accepts an optional `instance <N>` parameter:
+
+```
+lcp create vxlan_tunnel1200 host-if vxlan1200 instance 1200
+```
+
+This creates `tap1200` in VPP, enabling self-documenting PPPoE map commands:
+
+```
+create pppoe map dp vxlan_tunnel1200 cp tap1200
+```
+
+Without `instance`, TAP numbers are auto-assigned sequentially from 4096
+(existing behavior, preserved for backward compatibility).
+
+The feature is available via both CLI and the new `lcp_itf_pair_add_del_v4`
+binary API message (with `tap_instance [default=0xffffffff]`).
+
+### Example VPP startup config (PPPoE over VXLAN)
+
+```
+# Loopback as VTEP source
+create loopback interface instance 0
+set interface ip address loop0 172.16.16.24/32
+set interface state loop0 up
+lcp create loop0 host-if loop0
+
+# Underlay
+set interface ip address eth0 89.35.50.6/27
+set interface state eth0 up
+ip route add 172.16.16.5/32 via 89.35.50.1 eth0
+ip route add 172.16.16.6/32 via 89.35.50.1 eth0
+
+# VXLAN tunnel per remote VLAN
+create vxlan tunnel src 172.16.16.24 dst 172.16.16.5 vni 11200 instance 1200
+set interface state vxlan_tunnel1200 up
+lcp create vxlan_tunnel1200 host-if vxlan1200 instance 1200
+create pppoe map dp vxlan_tunnel1200 cp tap1200
+```
+
+accel-ppp.conf:
+
+```ini
+[pppoe]
+interface=vxlan1200,vpp-cp=enable
+```
+
+### Notes
+
+- **RSS limitation:** When PPPoE is encapsulated inside VXLAN, switches
+  (e.g. Cisco Nexus 9396PX) cannot parse past the VXLAN header and hash
+  on L2 fields only.  This is a switch limitation, not a VPP issue.
+  Multiple subscribers across different VXLAN tunnels naturally distribute
+  across workers.
+- **Scale tested:** 128 VXLAN tunnels across 2 VTEPs.
+- **Full design document:** See
+  [patches/PPPOE-over-VXLAN-Feasibility-Study.md](../patches/PPPOE-over-VXLAN-Feasibility-Study.md)
+
 ## Why the RSS Patch?
 
 The RSS patch solves a **critical performance problem** specific to Intel
