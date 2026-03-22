@@ -145,6 +145,17 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      vnet_hw_interface_t *hi0 =
 		vnet_get_sup_hw_interface (vnm, sw_if_index0);
 	      t0 = &vxm->tunnels[hi0->dev_instance];
+	      /* When invoked via a stacked midchain (e.g. PPPoE over VXLAN),
+	       * sw_if_index[VLIB_TX] is the outer tunnel's interface, not
+	       * the VXLAN tunnel's.  Fall back to ip.adj_index[VLIB_TX]
+	       * which tunnel-output set to the VXLAN sw_if_index via the
+	       * interface-tx-dpo. */
+	      if (PREDICT_FALSE (t0->sw_if_index != sw_if_index0))
+		{
+		  hi0 = vnet_get_sup_hw_interface (
+		    vnm, vnet_buffer (b0)->ip.adj_index[VLIB_TX]);
+		  t0 = &vxm->tunnels[hi0->dev_instance];
+		}
 	      /* Note: change to always set next0 if it may set to drop */
 	      next0 = t0->next_dpo.dpoi_next_node;
 	      dpoi_idx0 = t0->next_dpo.dpoi_index;
@@ -166,6 +177,12 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  vnet_hw_interface_t *hi1 =
 		    vnet_get_sup_hw_interface (vnm, sw_if_index1);
 		  t1 = &vxm->tunnels[hi1->dev_instance];
+		  if (PREDICT_FALSE (t1->sw_if_index != sw_if_index1))
+		    {
+		      hi1 = vnet_get_sup_hw_interface (
+			vnm, vnet_buffer (b1)->ip.adj_index[VLIB_TX]);
+		      t1 = &vxm->tunnels[hi1->dev_instance];
+		    }
 		  /* Note: change to always set next1 if it may set to drop */
 		  next1 = t1->next_dpo.dpoi_next_node;
 		  dpoi_idx1 = t1->next_dpo.dpoi_index;
@@ -175,8 +192,34 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  vnet_buffer (b0)->ip.adj_index[VLIB_TX] = dpoi_idx0;
 	  vnet_buffer (b1)->ip.adj_index[VLIB_TX] = dpoi_idx1;
 
-	  ASSERT (t0->rewrite_header.data_bytes == underlay_hdr_len);
-	  ASSERT (t1->rewrite_header.data_bytes == underlay_hdr_len);
+	  if (PREDICT_FALSE (t0->rewrite_header.data_bytes != underlay_hdr_len))
+	    {
+	      static int warned;
+	      if (!warned)
+		{
+		  clib_warning ("vxlan encap x2[0]: tunnel %d data_bytes %u "
+				"!= expected %u",
+				(int) (t0 - vxm->tunnels),
+				(unsigned) t0->rewrite_header.data_bytes,
+				(unsigned) underlay_hdr_len);
+		  warned = 1;
+		}
+	      next0 = VXLAN_ENCAP_NEXT_DROP;
+	    }
+	  if (PREDICT_FALSE (t1->rewrite_header.data_bytes != underlay_hdr_len))
+	    {
+	      static int warned;
+	      if (!warned)
+		{
+		  clib_warning ("vxlan encap x2[1]: tunnel %d data_bytes %u "
+				"!= expected %u",
+				(int) (t1 - vxm->tunnels),
+				(unsigned) t1->rewrite_header.data_bytes,
+				(unsigned) underlay_hdr_len);
+		  warned = 1;
+		}
+	      next1 = VXLAN_ENCAP_NEXT_DROP;
+	    }
 	  vnet_rewrite_two_headers (*t0, *t1, vlib_buffer_get_current (b0),
 				    vlib_buffer_get_current (b1),
 				    underlay_hdr_len);
@@ -370,13 +413,32 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      vnet_hw_interface_t *hi0 =
 		vnet_get_sup_hw_interface (vnm, sw_if_index0);
 	      t0 = &vxm->tunnels[hi0->dev_instance];
+	      if (PREDICT_FALSE (t0->sw_if_index != sw_if_index0))
+		{
+		  hi0 = vnet_get_sup_hw_interface (
+		    vnm, vnet_buffer (b0)->ip.adj_index[VLIB_TX]);
+		  t0 = &vxm->tunnels[hi0->dev_instance];
+		}
 	      /* Note: change to always set next0 if it may be set to drop */
 	      next0 = t0->next_dpo.dpoi_next_node;
 	      dpoi_idx0 = t0->next_dpo.dpoi_index;
 	    }
 	  vnet_buffer (b0)->ip.adj_index[VLIB_TX] = dpoi_idx0;
 
-	  ASSERT (t0->rewrite_header.data_bytes == underlay_hdr_len);
+	  if (PREDICT_FALSE (t0->rewrite_header.data_bytes != underlay_hdr_len))
+	    {
+	      static int warned;
+	      if (!warned)
+		{
+		  clib_warning ("vxlan encap x1: tunnel %d data_bytes %u "
+				"!= expected %u",
+				(int) (t0 - vxm->tunnels),
+				(unsigned) t0->rewrite_header.data_bytes,
+				(unsigned) underlay_hdr_len);
+		  warned = 1;
+		}
+	      next0 = VXLAN_ENCAP_NEXT_DROP;
+	    }
 	  vnet_rewrite_one_header (*t0, vlib_buffer_get_current (b0),
 				   underlay_hdr_len);
 
