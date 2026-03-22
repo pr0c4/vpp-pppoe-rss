@@ -195,8 +195,8 @@ interface=vxlan1200,vpp-cp=enable
   Multiple subscribers across different VXLAN tunnels naturally distribute
   across workers.
 - **Scale tested:** 128 VXLAN tunnels across 2 VTEPs.
-- **Full design document:** See
-  [patches/PPPOE-over-VXLAN-Feasibility-Study.md](../patches/PPPOE-over-VXLAN-Feasibility-Study.md)
+- **Full design document:** The detailed feasibility study is maintained in the
+  parent accel-ppp-ng repository at `patches/PPPOE-over-VXLAN-Feasibility-Study.md`.
 
 ## Why the RSS Patch?
 
