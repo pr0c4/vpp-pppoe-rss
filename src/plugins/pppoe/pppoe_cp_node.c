@@ -408,7 +408,54 @@ VLIB_NODE_FN (pppoe_cp_dispatch_node) (vlib_main_t * vm,
 	      goto trace00;
 	    }
 
-          vlib_buffer_reset(b0);
+          /* Navigate back to Ethernet header using l2.l2_len (set by
+             pppoe-input Task 2 for the normal path, or by vxlan decap).
+             For the direct-discovery path (ethernet-input → pppoe-cp-dispatch,
+             bypassing pppoe-input), l2.l2_len may be stale — fall back to
+             hdr offsets or default 14. */
+          {
+            u8 l2_len0 = vnet_buffer (b0)->l2.l2_len;
+
+            /* Validate: in range [14..22] AND does not exceed current_data
+               (prevents negative-offset underflow from stale metadata). */
+            if (PREDICT_FALSE (
+                  l2_len0 < sizeof (ethernet_header_t) ||
+                  l2_len0 > sizeof (ethernet_header_t) +
+                            2 * sizeof (ethernet_vlan_header_t) ||
+                  (i16) l2_len0 > b0->current_data))
+              {
+                /* Fallback #1: derive from hdr offsets (reliable for
+                   ethernet-input paths; stale for VXLAN but VXLAN always
+                   has valid l2.l2_len so we don't reach here). */
+                if ((b0->flags &
+                     (VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
+                      VNET_BUFFER_F_L3_HDR_OFFSET_VALID)) ==
+                    (VNET_BUFFER_F_L2_HDR_OFFSET_VALID |
+                     VNET_BUFFER_F_L3_HDR_OFFSET_VALID))
+                  {
+                    i16 delta0 = vnet_buffer (b0)->l3_hdr_offset -
+                                 vnet_buffer (b0)->l2_hdr_offset;
+                    if (delta0 >= (i16) sizeof (ethernet_header_t) &&
+                        delta0 <= (i16) (sizeof (ethernet_header_t) +
+                                  2 * sizeof (ethernet_vlan_header_t)) &&
+                        delta0 <= b0->current_data)
+                      l2_len0 = (u8) delta0;
+                  }
+              }
+
+            /* Fallback #2: if still invalid, use safe default. */
+            if (PREDICT_FALSE (
+                  l2_len0 < sizeof (ethernet_header_t) ||
+                  l2_len0 > sizeof (ethernet_header_t) +
+                            2 * sizeof (ethernet_vlan_header_t) ||
+                  (i16) l2_len0 > b0->current_data))
+              l2_len0 = sizeof (ethernet_header_t);
+
+            /* Rewind buffer to Ethernet header. */
+            i16 rewind0 = (i16) l2_len0;
+            b0->current_length += rewind0;
+            b0->current_data -= rewind0;
+          }
           h0 = vlib_buffer_get_current (b0);
 
 	  if (pem->is_auto_discovery)

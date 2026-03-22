@@ -164,7 +164,14 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
           error1 = 0;
 
 		  /* get client mac */
-          vlib_buffer_reset(b0);
+          /* Conditional reset: ethernet-input advances past the Ethernet
+             header and sets l3_hdr_offset == current_data.  For that path,
+             reset to byte 0 to expose the full Ethernet frame.
+             VXLAN and device-input leave current_data at the inner/outer
+             Ethernet header already — skip the reset. */
+          if ((b0->flags & VNET_BUFFER_F_L3_HDR_OFFSET_VALID) &&
+              b0->current_data == (i16) vnet_buffer (b0)->l3_hdr_offset)
+            vlib_buffer_reset (b0);
           h0 = vlib_buffer_get_current (b0);
 
 		  /* get pppoe header */
@@ -181,7 +188,14 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 				goto trace0;
 			  }
 		  } else {
-			  pppoe0 = (pppoe_header_t*)(h0+1);
+			  pppoe0 = (pppoe_header_t *)(h0 + 1);
+			  if (type0 != ETHERNET_TYPE_PPPOE_DISCOVERY &&
+			      type0 != ETHERNET_TYPE_PPPOE_SESSION) {
+				error0 = PPPOE_ERROR_BAD_VER_TYPE;
+				result0.fields.session_index = ~0;
+				next0 = PPPOE_INPUT_NEXT_DROP;
+				goto trace0;
+			  }
 		  }
 
           ppp_proto0 = clib_net_to_host_u16(pppoe0->ppp_proto);          
@@ -193,6 +207,10 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  	    vlib_buffer_advance(b0, sizeof(*h0))
 	      :
 	  	    vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*vlan0));
+	      vnet_buffer (b0)->l2.l2_len =
+	        vlan0 ? sizeof (ethernet_header_t) +
+	                sizeof (ethernet_vlan_header_t)
+	              : sizeof (ethernet_header_t);
 	      error0 = PPPOE_ERROR_CONTROL_PLANE;
 	      next0 = PPPOE_INPUT_NEXT_CP_INPUT;
 	      result0.fields.session_index = ~0;
@@ -261,7 +279,9 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
             }
 
           /* get client mac */
-          vlib_buffer_reset(b1);
+          if ((b1->flags & VNET_BUFFER_F_L3_HDR_OFFSET_VALID) &&
+              b1->current_data == (i16) vnet_buffer (b1)->l3_hdr_offset)
+            vlib_buffer_reset (b1);
           h1 = vlib_buffer_get_current (b1);
 
 		  /* get pppoe header */
@@ -278,7 +298,14 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 				goto trace1;
 			  }
 		  } else {
-			  pppoe1 = (pppoe_header_t*)(h1+1);
+			  pppoe1 = (pppoe_header_t *)(h1 + 1);
+			  if (type1 != ETHERNET_TYPE_PPPOE_DISCOVERY &&
+			      type1 != ETHERNET_TYPE_PPPOE_SESSION) {
+				error1 = PPPOE_ERROR_BAD_VER_TYPE;
+				result1.fields.session_index = ~0;
+				next1 = PPPOE_INPUT_NEXT_DROP;
+				goto trace1;
+			  }
 		  }
 
 		  ppp_proto1 = clib_net_to_host_u16(pppoe1->ppp_proto);
@@ -290,6 +317,10 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  	    vlib_buffer_advance(b1, sizeof(*h1))
 	      :
 	  	    vlib_buffer_advance(b1, sizeof(*h1)+sizeof(*vlan1));
+	      vnet_buffer (b1)->l2.l2_len =
+	        vlan1 ? sizeof (ethernet_header_t) +
+	                sizeof (ethernet_vlan_header_t)
+	              : sizeof (ethernet_header_t);
 	      error1 = PPPOE_ERROR_CONTROL_PLANE;
 	      next1 = PPPOE_INPUT_NEXT_CP_INPUT;
 	      result1.fields.session_index = ~0;
@@ -389,7 +420,9 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  error0 = 0;
 
           /* get client mac */
-          vlib_buffer_reset(b0);
+          if ((b0->flags & VNET_BUFFER_F_L3_HDR_OFFSET_VALID) &&
+              b0->current_data == (i16) vnet_buffer (b0)->l3_hdr_offset)
+            vlib_buffer_reset (b0);
           h0 = vlib_buffer_get_current (b0);
 
 		  /* get pppoe header */
@@ -406,7 +439,14 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 				goto trace00;
 			  }
 		  } else {
-			  pppoe0 = (pppoe_header_t*)(h0+1);
+			  pppoe0 = (pppoe_header_t *)(h0 + 1);
+			  if (type0 != ETHERNET_TYPE_PPPOE_DISCOVERY &&
+			      type0 != ETHERNET_TYPE_PPPOE_SESSION) {
+				error0 = PPPOE_ERROR_BAD_VER_TYPE;
+				result0.fields.session_index = ~0;
+				next0 = PPPOE_INPUT_NEXT_DROP;
+				goto trace00;
+			  }
 		  }
 
           ppp_proto0 = clib_net_to_host_u16(pppoe0->ppp_proto);   
@@ -417,6 +457,10 @@ VLIB_NODE_FN (pppoe_input_node) (vlib_main_t * vm,
 	  	    vlib_buffer_advance(b0, sizeof(*h0))
 	      :
 	  	    vlib_buffer_advance(b0, sizeof(*h0)+sizeof(*vlan0));
+	      vnet_buffer (b0)->l2.l2_len =
+	        vlan0 ? sizeof (ethernet_header_t) +
+	                sizeof (ethernet_vlan_header_t)
+	              : sizeof (ethernet_header_t);
 	      error0 = PPPOE_ERROR_CONTROL_PLANE;
 	      next0 = PPPOE_INPUT_NEXT_CP_INPUT;
 	      result0.fields.session_index = ~0;
