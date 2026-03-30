@@ -82,6 +82,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 pkts_encapsulated = 0;
   clib_thread_index_t thread_index = vlib_get_thread_index ();
   u32 sw_if_index0 = 0, sw_if_index1 = 0;
+  u32 count_sw_if_index0 = 0, count_sw_if_index1 = 0;
   u32 next0 = 0, next1 = 0;
   vxlan_tunnel_t *t0 = NULL, *t1 = NULL;
   index_t dpoi_idx0 = INDEX_INVALID, dpoi_idx1 = INDEX_INVALID;
@@ -148,6 +149,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (sw_if_index0 != vnet_buffer (b0)->sw_if_index[VLIB_TX])
 	    {
 	      sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_TX];
+	      count_sw_if_index0 = sw_if_index0;
 	      vnet_hw_interface_t *hi0 =
 		vnet_get_sup_hw_interface (vnm, sw_if_index0);
 	      t0 = &vxm->tunnels[hi0->dev_instance];
@@ -195,6 +197,10 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		      sw_if_index0 = 0;
 		      goto resolve_b1;
 		    }
+		  /* Charge VXLAN tunnel TX stats to the recovered tunnel,
+		   * not the stacked child (e.g. PPPoE session) that
+		   * adj-midchain-tx already counted. */
+		  count_sw_if_index0 = recovered_sw0;
 		}
 	      /* Note: change to always set next0 if it may set to drop */
 	      next0 = t0->next_dpo.dpoi_next_node;
@@ -209,6 +215,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		  sw_if_index0 == vnet_buffer (b1)->sw_if_index[VLIB_TX])
 		{
 		  sw_if_index1 = sw_if_index0;
+		  count_sw_if_index1 = count_sw_if_index0;
 		  t1 = t0;
 		  next1 = next0;
 		  dpoi_idx1 = dpoi_idx0;
@@ -216,6 +223,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      else
 		{
 		  sw_if_index1 = vnet_buffer (b1)->sw_if_index[VLIB_TX];
+		  count_sw_if_index1 = sw_if_index1;
 		  vnet_hw_interface_t *hi1 =
 		    vnet_get_sup_hw_interface (vnm, sw_if_index1);
 		  t1 = &vxm->tunnels[hi1->dev_instance];
@@ -265,6 +273,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  sw_if_index1 = 0;
 			  goto done_resolve;
 			}
+		      /* Charge VXLAN tunnel TX stats to the recovered
+		       * tunnel — see comment at x2-b0 site. */
+		      count_sw_if_index1 = recovered_sw1;
 		    }
 		  /* Note: change to always set next1 if it may set to drop */
 		  next1 = t1->next_dpo.dpoi_next_node;
@@ -495,10 +506,12 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    vnet_buffer (b1)->ip.flow_hash = flow_hash1;
 
 	stats_x2:
-	  if (!drop0 && !drop1 && sw_if_index0 == sw_if_index1)
+	  if (!drop0 && !drop1 &&
+	      count_sw_if_index0 == count_sw_if_index1)
 	    {
 	      vlib_increment_combined_counter (tx_counter, thread_index,
-					       sw_if_index0, 2, len0 + len1);
+					       count_sw_if_index0, 2,
+					       len0 + len1);
 	      pkts_encapsulated += 2;
 	    }
 	  else
@@ -506,13 +519,15 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	      if (!drop0)
 		{
 		  vlib_increment_combined_counter (tx_counter, thread_index,
-						   sw_if_index0, 1, len0);
+						   count_sw_if_index0,
+						   1, len0);
 		  pkts_encapsulated++;
 		}
 	      if (!drop1)
 		{
 		  vlib_increment_combined_counter (tx_counter, thread_index,
-						   sw_if_index1, 1, len1);
+						   count_sw_if_index1,
+						   1, len1);
 		  pkts_encapsulated++;
 		}
 	    }
@@ -571,6 +586,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  if (sw_if_index0 != vnet_buffer (b0)->sw_if_index[VLIB_TX])
 	    {
 	      sw_if_index0 = vnet_buffer (b0)->sw_if_index[VLIB_TX];
+	      count_sw_if_index0 = sw_if_index0;
 	      vnet_hw_interface_t *hi0 =
 		vnet_get_sup_hw_interface (vnm, sw_if_index0);
 	      t0 = &vxm->tunnels[hi0->dev_instance];
@@ -607,6 +623,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			node->errors[VXLAN_ENCAP_ERROR_BAD_SW_IF_INDEX];
 		      goto trace_x1;
 		    }
+		  /* Charge VXLAN tunnel TX stats to the recovered
+		   * tunnel — see comment at x2-b0 site. */
+		  count_sw_if_index0 = recovered_sw0;
 		}
 	      /* Note: change to always set next0 if it may be set to drop */
 	      next0 = t0->next_dpo.dpoi_next_node;
@@ -712,7 +731,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  vnet_buffer (b0)->ip.flow_hash = flow_hash0;
 
 	  vlib_increment_combined_counter (tx_counter, thread_index,
-					   sw_if_index0, 1, len0);
+					   count_sw_if_index0, 1, len0);
 	  pkts_encapsulated++;
 
 	trace_x1:
