@@ -18,7 +18,7 @@ of changes on top of upstream VPP:
 |-------|---------|---------|
 | VPP v25.06 base | 14 376 | Upstream VPP release |
 | VyOS patches | 24 | XFRM/IPsec, PPPoE session mgmt, LCP resync, policer, DET44 IPFIX, systemd notify, VyOS versioning |
-| **Feature patches** | **8** | **X710 DDP RSS fix, PPPoE-over-VXLAN, LCP improvements, VXLAN encap hardening** |
+| **Feature patches** | **9** | **X710 DDP RSS fix, PPPoE-over-VXLAN, LCP improvements, VXLAN encap hardening, TX counter attribution fix** |
 
 This VPP build is intended to be used with
 [**accel-ppp-ng**](https://github.com/accel-ppp/accel-ppp-ng) as the **PPPoE
@@ -134,6 +134,44 @@ handled entirely within VPP's data plane at wire speed.
 | `8da65926e` | `vxlan/encap.c` | Fix tunnel lookup for stacked midchains — `adj_index[VLIB_TX]` fallback when `sw_if_index[VLIB_TX]` doesn't match a VXLAN tunnel |
 | `9b7ecfd23` | `vxlan/encap.c` | Harden encap: 4-step safe DPO pre-validation (bounds + pool_is_free + sup_hw + cross-check), per-buffer drop split, `BAD_SW_IF_INDEX` error counter |
 | `4ab24b3a9` | `vxlan/encap.c` | Fix x2 early-drop: replace `goto trace_x2` with `drop0`/`drop1` flags and labeled jumps so peer buffer in dual-loop never inherits stale state |
+| `599f401c3` | `vxlan/encap.c` | Fix stacked-midchain TX counter attribution: preserve `sw_if_index*` as cache keys, add separate `count_sw_if_index*` billing keys, and charge VXLAN TX stats to the recovered tunnel instead of the child PPPoE session |
+
+### TX counter attribution fix
+
+When `vxlan4-encap` is reached through a stacked midchain such as
+PPPoE-over-VXLAN, `adj-midchain-tx` correctly increments the PPPoE session TX
+counter first.  Before this fix, the local VXLAN TX counter update in
+`vxlan/encap.c` could still bill the packet to the original child interface in
+`sw_if_index[VLIB_TX]`, which produced two bad outcomes:
+
+- PPPoE session TX appeared roughly doubled
+- `vxlan_tunnel<N>` TX stayed near zero even while traffic was flowing
+
+The fix introduces a separate cached accounting key
+(`count_sw_if_index0` / `count_sw_if_index1`) used only for
+`vlib_increment_combined_counter()`.  On the fallback path, VXLAN encapsulation
+continues to use the recovered tunnel object for forwarding and rewrite, but TX
+stats are now charged to the recovered VXLAN tunnel rather than the PPPoE child
+interface.
+
+This keeps the fast-path cache semantics intact:
+
+- `sw_if_index0` / `sw_if_index1` remain the burst reuse keys
+- the x2 b1-reuses-b0 optimization still works
+- buffer metadata is not rewritten as part of this accounting fix
+
+### Expected counter behavior after the fix
+
+For a single ~1 Gbps PPPoE-over-VXLAN subscriber flow, the counters should now
+look approximately like this:
+
+- PPPoE session TX: ~1 Gbps
+- VXLAN tunnel TX: ~1 Gbps
+- physical egress TX (for example `eth0`): slightly above 1 Gbps due to outer encapsulation overhead
+
+If a Grafana panel sums all interface TX counters together, it will still show
+more than the physical line rate because it is adding traffic counted at
+multiple layers (PPPoE session + VXLAN tunnel + physical egress interface).
 
 ### Example VPP config
 
@@ -219,6 +257,87 @@ if (ns && ns[0])
   clib_strcmp (ns, ...);
 ```
 
+### LCP host-interface MAC drift on `vxlan*`
+
+In PPPoE-over-VXLAN deployments, each VPP dataplane tunnel is paired with a
+Linux host interface via LCP:
+
+```
+vxlan_tunnel<N>  <->  tap<N>  <->  vxlan<N>
+```
+
+For PPPoE discovery, this Linux-facing `vxlan<N>` interface must keep the same
+MAC address as the VPP tunnel, typically `02:aa:bb:cc:dd:ff` in the example
+configs above.  If the host-side MAC drifts, accel-ppp-ng can still receive
+broadcast `PADI` frames but silently drop unicast `PADR` frames addressed to
+the expected AC MAC.  Operationally this looks like:
+
+- `PADI -> PADO` appears in accel logs
+- the subscriber retransmits `PADR` on the wire
+- accel-ppp-ng never logs or processes that `PADR`
+- moving the subscriber to another VXLAN may appear to "fix" the issue
+
+#### Root cause
+
+The drift is **not primarily a netlink socket buffer exhaustion problem**.
+The validated root cause is a race between:
+
+1. VPP/LCP explicitly programming the host-interface MAC during TAP creation
+2. systemd-udevd applying the default link policy from
+   `/usr/lib/systemd/network/99-default.link`, which contains:
+
+```ini
+[Link]
+MACAddressPolicy=persistent
+```
+
+Because the LCP-created Linux interfaces show up as `Driver=tun`, the default
+systemd link policy also matches them.  During interface creation, the host
+interface can briefly transition through multiple MAC addresses:
+
+- VPP's intended static MAC (`02:aa:bb:cc:dd:ff`)
+- a transient kernel/default-generated MAC
+- a stable per-interface "persistent" MAC chosen by systemd
+
+Whichever writer wins last determines the Linux-visible MAC.  This explains why
+the problem may affect only a subset of tunnels on a given boot.
+
+#### Validated fix
+
+Add a systemd link override so `vxlan*` host interfaces created by LCP do not
+use `MACAddressPolicy=persistent`:
+
+File: `/etc/systemd/network/10-vpp-vxlan.link`
+
+```ini
+[Match]
+OriginalName=vxlan*
+Driver=tun
+
+[Link]
+MACAddressPolicy=none
+```
+
+Then reload udev and recreate the interfaces:
+
+```bash
+sudo udevadm control --reload
+sudo systemctl restart systemd-udevd
+sudo systemctl restart vpp
+```
+
+After this override was applied and VPP restarted, all `vxlan*` host
+interfaces came up with the expected MAC and the PPPoE discovery failure was no
+longer reproducible.
+
+#### Notes
+
+- Temporary `linux-nl` tuning (for example, increasing batch size and reducing
+  batch delay) can reduce the race window, but it is **not the root fix**.
+- The `.link` override alone was sufficient in validation testing.
+- If you use a different host-interface naming scheme, adjust the `[Match]`
+  section accordingly.
+
 ---
 
 ## All Feature-Branch Commits
@@ -233,6 +352,7 @@ if (ns && ns[0])
 | 6 | `f6a5ff2ab` | linux-cp: fix clib_c11_violation when default namespace is NULL |
 | 7 | `4ab24b3a9` | vxlan/encap: fix x2 early-drop stale state in tunnel resolution |
 | 8 | `8f9af7602` | docs: fix broken cross-repo link in VPP README |
+| 9 | `599f401c3` | vxlan/encap: fix TX counter attribution for stacked midchain (PPPoE over VXLAN) |
 
 ---
 
@@ -366,6 +486,7 @@ sudo vppctl show policer
 | Traffic still on one worker | Confirm DDP profile is loaded, ensure multiple flows exist |
 | `clib_c11_violation` spam | Upgrade to `pppoe-over-vxlan` branch (commit `f6a5ff2ab`) |
 | VXLAN encap crash (SIGABRT) | Upgrade to `pppoe-over-vxlan` branch (commits `8da65926e` + `9b7ecfd23` + `4ab24b3a9`) |
+| PPPoE discovery stops at `PADI/PADO` on some `vxlan*` interfaces | Add `/etc/systemd/network/10-vpp-vxlan.link` with `MACAddressPolicy=none`, then restart `systemd-udevd` and `vpp` |
 
 ---
 

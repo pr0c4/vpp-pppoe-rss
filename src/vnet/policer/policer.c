@@ -109,6 +109,20 @@ policer_del (vlib_main_t *vm, u32 policer_index)
 
   policer = &pm->policers[policer_index];
 
+  /* Scrub all interface mappings that still reference this policer */
+  {
+    vlib_dir_t d;
+    for (d = 0; d < VLIB_N_RX_TX; d++)
+      {
+	u32 i;
+	for (i = 0; i < vec_len (pm->policer_index_by_sw_if_index[d]); i++)
+	  {
+	    if (pm->policer_index_by_sw_if_index[d][i] == policer_index)
+	      pm->policer_index_by_sw_if_index[d][i] = ~0;
+	  }
+      }
+  }
+
   p = hash_get_mem (pm->policer_config_by_name, policer->name);
 
   /* free policer config */
@@ -231,12 +245,14 @@ policer_input (u32 policer_index, u32 sw_if_index, vlib_dir_t dir, bool apply)
 
   if (apply)
     {
-      vec_validate (pm->policer_index_by_sw_if_index[dir], sw_if_index);
+      vec_validate_init_empty (pm->policer_index_by_sw_if_index[dir],
+				  sw_if_index, ~0);
       pm->policer_index_by_sw_if_index[dir][sw_if_index] = policer_index;
     }
   else
     {
-      pm->policer_index_by_sw_if_index[dir][sw_if_index] = ~0;
+      if (sw_if_index < vec_len (pm->policer_index_by_sw_if_index[dir]))
+	pm->policer_index_by_sw_if_index[dir][sw_if_index] = ~0;
     }
 
   if (dir == VLIB_RX)

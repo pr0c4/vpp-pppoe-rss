@@ -48,9 +48,11 @@ format_policer_trace (u8 * s, va_list * args)
   return s;
 }
 
-#define foreach_vnet_policer_error              \
-_(TRANSMIT, "Packets Transmitted")              \
-_(DROP, "Packets Dropped")
+#define foreach_vnet_policer_error                                  \
+_(TRANSMIT, "Packets Transmitted")                                  \
+_(DROP, "Packets Dropped")                                          \
+_(NO_POLICER, "Packets Bypassed (no policer)")                      \
+_(STALE_POLICER, "Packets Bypassed (stale policer mapping)")
 
 typedef enum
 {
@@ -75,6 +77,8 @@ vnet_policer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   vnet_policer_main_t *pm = &vnet_policer_main;
   u64 time_in_policer_periods;
   u32 transmitted = 0;
+  u32 no_policer = 0;
+  u32 stale_policer = 0;
 
   time_in_policer_periods =
     clib_cpu_time_now () >> POLICER_TICKS_PER_PERIOD_SHIFT;
@@ -123,14 +127,46 @@ vnet_policer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[dir];
 	  sw_if_index1 = vnet_buffer (b1)->sw_if_index[dir];
 
-	  pi0 = pm->policer_index_by_sw_if_index[dir][sw_if_index0];
-	  pi1 = pm->policer_index_by_sw_if_index[dir][sw_if_index1];
+	  pi0 = (sw_if_index0 < vec_len (pm->policer_index_by_sw_if_index[dir]))
+	    ? pm->policer_index_by_sw_if_index[dir][sw_if_index0] : ~0;
+	  pi1 = (sw_if_index1 < vec_len (pm->policer_index_by_sw_if_index[dir]))
+	    ? pm->policer_index_by_sw_if_index[dir][sw_if_index1] : ~0;
 
-	  act0 = vnet_policer_police (vm, b0, pi0, time_in_policer_periods,
-				      POLICE_CONFORM /* no chaining */, true);
+	  if (PREDICT_FALSE (pi0 == ~0))
+	    {
+	      /* No policer configured for this interface */
+	      act0 = QOS_ACTION_TRANSMIT;
+	      no_policer++;
+	    }
+	  else if (PREDICT_FALSE (pool_is_free_index (pm->policers, pi0)))
+	    {
+	      /* Stale mapping — policer was deleted but mapping lingers */
+	      act0 = QOS_ACTION_TRANSMIT;
+	      stale_policer++;
+	    }
+	  else
+	    {
+	      ASSERT (pi0 < pool_len (pm->policers));
+	      act0 = vnet_policer_police (vm, b0, pi0, time_in_policer_periods,
+					 POLICE_CONFORM /* no chaining */, true);
+	    }
 
-	  act1 = vnet_policer_police (vm, b1, pi1, time_in_policer_periods,
-				      POLICE_CONFORM /* no chaining */, true);
+	  if (PREDICT_FALSE (pi1 == ~0))
+	    {
+	      act1 = QOS_ACTION_TRANSMIT;
+	      no_policer++;
+	    }
+	  else if (PREDICT_FALSE (pool_is_free_index (pm->policers, pi1)))
+	    {
+	      act1 = QOS_ACTION_TRANSMIT;
+	      stale_policer++;
+	    }
+	  else
+	    {
+	      ASSERT (pi1 < pool_len (pm->policers));
+	      act1 = vnet_policer_police (vm, b1, pi1, time_in_policer_periods,
+					 POLICE_CONFORM /* no chaining */, true);
+	    }
 
 	  if (PREDICT_FALSE (act0 == QOS_ACTION_HANDOFF))
 	    {
@@ -207,10 +243,27 @@ vnet_policer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  b0 = vlib_get_buffer (vm, bi0);
 
 	  sw_if_index0 = vnet_buffer (b0)->sw_if_index[dir];
-	  pi0 = pm->policer_index_by_sw_if_index[dir][sw_if_index0];
+	  pi0 = (sw_if_index0 < vec_len (pm->policer_index_by_sw_if_index[dir]))
+	    ? pm->policer_index_by_sw_if_index[dir][sw_if_index0] : ~0;
 
-	  act0 = vnet_policer_police (vm, b0, pi0, time_in_policer_periods,
-				      POLICE_CONFORM /* no chaining */, true);
+	  if (PREDICT_FALSE (pi0 == ~0))
+	    {
+	      /* No policer configured for this interface */
+	      act0 = QOS_ACTION_TRANSMIT;
+	      no_policer++;
+	    }
+	  else if (PREDICT_FALSE (pool_is_free_index (pm->policers, pi0)))
+	    {
+	      /* Stale mapping — policer was deleted but mapping lingers */
+	      act0 = QOS_ACTION_TRANSMIT;
+	      stale_policer++;
+	    }
+	  else
+	    {
+	      ASSERT (pi0 < pool_len (pm->policers));
+	      act0 = vnet_policer_police (vm, b0, pi0, time_in_policer_periods,
+					 POLICE_CONFORM /* no chaining */, true);
+	    }
 
 	  if (PREDICT_FALSE (act0 == QOS_ACTION_HANDOFF))
 	    {
@@ -249,6 +302,11 @@ vnet_policer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 
   vlib_node_increment_counter (vm, node->node_index,
 			       VNET_POLICER_ERROR_TRANSMIT, transmitted);
+  vlib_node_increment_counter (vm, node->node_index,
+			       VNET_POLICER_ERROR_NO_POLICER, no_policer);
+  vlib_node_increment_counter (vm, node->node_index,
+			       VNET_POLICER_ERROR_STALE_POLICER,
+			       stale_policer);
   return frame->n_vectors;
 }
 
@@ -281,7 +339,6 @@ VNET_FEATURE_INIT (policer_input_node, static) = {
 VNET_FEATURE_INIT (policer_input_ip4_unicast_node, static) = {
   .arc_name = "ip4-unicast",
   .node_name = "policer-input",
-  .runs_before = VNET_FEATURES ("det44-in2out")
 };
 
 VNET_FEATURE_INIT (policer_input_ip6_unicast_node, static) = {
